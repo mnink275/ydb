@@ -1095,6 +1095,18 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             State_ = FetchingBuild{*this};
         } else if (auto* s = std::get_if<FetchingBuild>(&State_)) {
             FetchingBuild& state = *s;
+            if constexpr (!IsGrid && !Join.Mark && requires { state.Build.CanPackBuildToPages(); }) {
+                if (!Any_.Build && state.Build.CanPackBuildToPages()) {
+                    const auto status = state.Build.FetchToPages(state.Spiller, DropNullKeyBuildRows_, notEnoughMemory);
+                    if (status == NYql::NUdf::EFetchStatus::Yield) {
+                        return EFetchResult::Yield;
+                    }
+                    if (status == NYql::NUdf::EFetchStatus::Finish) {
+                        State_ = BuildingInMemoryTable{*this, std::move(state.Spiller)};
+                    }
+                    return EFetchResult::One;
+                }
+            }
             if (!state.Pack.has_value()) {
                 FetchResult<TPackResult> var = FetchBuild(state);
                 NYql::NUdf::EFetchStatus status = AsStatus(var);

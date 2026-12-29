@@ -64,15 +64,11 @@ class TBlockPackedTupleSource : public NNonCopyable::TMoveOnly {
     }
 
     FetchResult<IBlockLayoutConverter::TPackResult> FetchRow() {
-        if (Finished()) {
+        const auto status = FetchBlock();
+        if (status == NYql::NUdf::EFetchStatus::Finish) {
             return Finish{};
         }
-        auto res = StreamValues_.WideFetch(Buff_.data(), Buff_.size());
-        if (res != NYql::NUdf::EFetchStatus::Ok) {
-            if (res == NYql::NUdf::EFetchStatus::Finish) {
-                Finished_ = true;
-                return Finish{};
-            }
+        if (status == NYql::NUdf::EFetchStatus::Yield) {
             return Yield{};
         }
 
@@ -87,6 +83,53 @@ class TBlockPackedTupleSource : public NNonCopyable::TMoveOnly {
             return One{std::move(result)};
         }
 
+        ArrowBlockToInternalConverter_->Pack(GetColumns(), result);
+        return One{std::move(result)};
+    }
+
+    bool CanPackBuildToPages() const {
+        return ArrowBlockToInternalConverter_->CanBucketPackToPages();
+    }
+
+    template <TSpillerSettings Settings>
+    NYql::NUdf::EFetchStatus FetchToPages(TBucketsSpiller<Settings>& spiller, bool dropNullKeys,
+                                         std::predicate auto notEnoughMemory) {
+        using NYql::NUdf::EFetchStatus;
+        if (!PendingBlock_) {
+            const auto status = FetchBlock();
+            if (status != EFetchStatus::Ok) {
+                return status;
+            }
+            PendingBlock_ = ArrowBlockToInternalConverter_->PrepareBucketPack(GetColumns());
+            NextRow_ = 0;
+        }
+
+        // Fetching a block and materializing scalars can trigger memory pressure.
+        // Keep the input and cursor across Yield, but never retain pointers to pages.
+        const size_t rows = PendingBlock_->Columns.front().array()->length;
+        while (NextRow_ < rows) {
+            if (spiller.SpillWhile(notEnoughMemory) == ESpillResult::Spilling) {
+                return EFetchStatus::Yield;
+            }
+            NextRow_ = ArrowBlockToInternalConverter_->BucketPack(
+                *PendingBlock_, spiller.GetBuckets(), Settings, dropNullKeys, NextRow_);
+        }
+        PendingBlock_.reset();
+        return EFetchStatus::Ok;
+    }
+
+  private:
+    NYql::NUdf::EFetchStatus FetchBlock() {
+        if (Finished()) {
+            return NYql::NUdf::EFetchStatus::Finish;
+        }
+        const auto status = StreamValues_.WideFetch(Buff_.data(), Buff_.size());
+        Finished_ = status == NYql::NUdf::EFetchStatus::Finish;
+        return status;
+    }
+
+    TVector<arrow::Datum> GetColumns() {
+        const size_t cols = UserDataCols();
         TVector<arrow::Datum> columns = ArrowFromUV({Buff_.data(), cols});
         if (!ColumnPermutation_.empty()) {
             TVector<arrow::Datum> permuted(cols);
@@ -96,11 +139,9 @@ class TBlockPackedTupleSource : public NNonCopyable::TMoveOnly {
             columns = std::move(permuted);
         }
         NormalizeScalarColumns(columns);
-        ArrowBlockToInternalConverter_->Pack(columns, result);
-        return One{std::move(result)};
+        return columns;
     }
 
-  private:
     TVector<arrow::Datum> ArrowFromUV(std::span<const NYql::NUdf::TUnboxedValue> UVs) {
         TVector<arrow::Datum> arrow;
         for (const auto& uv : UVs) {
@@ -142,6 +183,8 @@ class TBlockPackedTupleSource : public NNonCopyable::TMoveOnly {
     std::span<NYql::NUdf::TUnboxedValue> Buff_;
     IBlockLayoutConverter* ArrowBlockToInternalConverter_;
     TVector<int> ColumnPermutation_;
+    std::optional<IBlockLayoutConverter::TBucketPackInput> PendingBlock_;
+    size_t NextRow_ = 0;
 };
 
 template<TPhysicalJoin Join>

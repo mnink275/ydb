@@ -1,5 +1,8 @@
 #include "block_layout_converter.h"
 #include "better_mkql_ensure.h"
+#include "hashes_calc.h"
+#include "spilled_storage.h"
+#include "bucket_pack_avx2.h"
 #include <yql/essentials/minikql/arrow/arrow_util.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
@@ -17,6 +20,10 @@
 #include <arrow/util/bitmap_ops.h>
 
 #include <util/generic/vector.h>
+
+#include <bit>
+#include <optional>
+#include <tuple>
 
 namespace NKikimr::NMiniKQL {
 
@@ -732,6 +739,49 @@ public:
             auto& pack = packs[bucket];
             pack.NTuples = pack.PackedTuples.size() / TupleLayout_->TotalRowSize;
         }
+    }
+
+    TBucketPackInput PrepareBucketPack(TVector<arrow::Datum> columns) override {
+        TBucketPackInput input;
+        input.Columns = std::move(columns);
+        std::tie(input.Data, input.Valid) = GetColumns_(input.Columns, input.Relocated);
+        return input;
+    }
+
+    size_t BucketPack(TBucketPackInput& input, std::span<TBucket> buckets,
+                      const TSpillerSettings& settings, bool dropNullKeys, size_t first) override {
+        MKQL_ENSURE(CanBucketPackToPages() && buckets.size() == 64 && settings.Buckets == 64 &&
+                    settings.BucketSizeBytes >= 0 && settings.SpillingPagesAtTime > 0,
+                    "incompatible layout or bucket count for paged packing");
+        const auto& layout = *TupleLayout_;
+        const size_t width = layout.TotalRowSize;
+        const size_t rows = input.Columns.front().array()->length;
+        MKQL_ENSURE(first <= rows && rows <= Max<ui32>(), "invalid range of bucket batch");
+        const size_t limit = settings.BucketSizeBytes;
+        const size_t budget = limit * settings.SpillingPagesAtTime;
+        const size_t count = std::min(rows - first, std::max<size_t>(1, budget / width));
+        const size_t pageRows = limit / width + 1;
+        const size_t initialRows = std::min(pageRows, std::bit_floor(std::max<size_t>(1, count / buckets.size())));
+
+#ifdef USE_X86_SIMD
+        if (NBucketPack::CanPackWords(layout)) {
+            NBucketPack::PackWords(layout, input, buckets, first, first + count, pageRows, initialRows, dropNullKeys);
+            return first + count;
+        }
+#endif
+        auto& page = buckets.front().BuildingPage;
+        NPackedTuple::TBucketPageOutput output{
+            TPaddedPtr(&page.NTuples, sizeof(TBucket)), buckets.data(),
+            [](void* context, ui32 index) {
+                static_cast<TBucket*>(context)[index].DetatchBuildingPage();
+            },
+            limit, initialRows, budget, static_cast<ui32>(first + count), dropNullKeys
+        };
+        layout.BucketPack(input.Data.data(), input.Valid.data(),
+                          TPaddedPtr(&page.PackedTuples, sizeof(TBucket)),
+                          TPaddedPtr(&page.Overflow, sizeof(TBucket)),
+                          first, count, Log2Buckets, &output);
+        return output.NextRow;
     }
 
     void Unpack(const TPackResult& packed, TVector<arrow::Datum>& columns) override {

@@ -7,6 +7,7 @@
 #include <ydb/library/yql/dq/comp_nodes/ut/join_perf/construct_join_graph.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_block_hash_join.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_join_common.h>
+#include <ydb/library/yql/dq/comp_nodes/hash_join_utils/block_layout_converter.h>
 #include <yql/essentials/minikql/codegen/codegen.h>
 #include <yql/essentials/minikql/comp_nodes/ut/mkql_computation_node_ut.h>
 #include <yql/essentials/minikql/computation/mock_spiller_factory_ut.h>
@@ -4204,6 +4205,197 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
 
     Y_UNIT_TEST(TestSlicedBlocksLeftSpillingLeftIsBuild) {
         Test(SlicedBlocksLeftSpillingTestDataLeftIsBuild(), true);
+    }
+
+    Y_UNIT_TEST_TWIN(TestBlockBuildPageBoundary, WithSpilling) {
+        TJoinTestData td;
+        auto& setup = *td.Setup;
+        td.Kind = EJoinKind::Inner;
+        td.JoinSettings.BuildSide = EBuildSide::Right;
+        td.SliceBlocks = true;
+        td.RightKeyColmns = {1};
+        td.Renames = {{0, EJoinSide::kRight}, {2, EJoinSide::kRight}};
+
+        // Fill exactly one page in the first block. The next matching row closes it.
+        constexpr size_t rowBytes = sizeof(ui32) + sizeof(ui64) + 1 + sizeof(ui16) + sizeof(ui8);
+        constexpr size_t blockRows = TestStorageSettings.BucketSizeBytes / rowBytes;
+        constexpr size_t batch = TestStorageSettings.SpillingPagesAtTime;
+        constexpr size_t rows = batch * (blockRows + 1) + 3;
+        td.BlockSize = blockRows;
+
+        using TKeys = TVector<std::optional<ui64>>;
+        TKeys keys(rows, 42);
+        TVector<ui16> ids(rows);
+        std::iota(ids.begin(), ids.end(), 0);
+        TVector<std::optional<ui8>> flags(rows, 1);
+        flags[blockRows] = std::nullopt;
+        flags.back() = std::nullopt;
+        td.Left = ConvertVectorsToTuples(setup, TKeys{42, std::nullopt});
+        td.Result = ConvertVectorsToTuples(setup, ids, flags);
+
+        keys.push_back(std::nullopt);
+        ids.push_back(0);
+        flags.push_back(1);
+        td.Right = ConvertVectorsToTuples(setup, ids, keys, flags);
+
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(WithSpilling);
+        auto graph = ConstructJoinGraphStream(td.Kind, ETestedJoinAlgo::kBlockHash, MakeJoinDescription(td),
+                                              true, td.JoinSettings);
+        CompareListAndBlockStreamIgnoringOrder(td.Result, *graph);
+
+        auto factory = std::dynamic_pointer_cast<TMockSpillerFactory>(graph->GetContext().SpillerFactory);
+        UNIT_ASSERT(factory);
+        UNIT_ASSERT_VALUES_EQUAL(factory->GetCreatedSpillers().size(), 1u);
+        auto spiller = std::dynamic_pointer_cast<TMockSpiller>(factory->GetCreatedSpillers().front());
+        UNIT_ASSERT(spiller);
+        const auto& sizes = spiller->GetPutSizes();
+        if (WithSpilling) {
+            // The first writes contain the row count followed by fixed-width tuples.
+            UNIT_ASSERT(sizes.size() >= batch);
+            for (size_t i = 0; i < batch; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(sizes[i], sizeof(i64) + (blockRows + 1) * rowBytes);
+            }
+        } else {
+            UNIT_ASSERT(sizes.empty());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestBlockBuildWordPages, WithSpilling) {
+        TJoinTestData td;
+        auto& setup = *td.Setup;
+        td.Kind = EJoinKind::Inner;
+        td.JoinSettings.BuildSide = EBuildSide::Right;
+        td.SliceBlocks = true;
+        td.LeftKeyColmns = {0};
+        td.RightKeyColmns = {0};
+        td.Renames = {{1, EJoinSide::kRight}};
+
+        // Fill a single bucket, including a NULL payload, a dropped key
+        // inside a group of four and a partial group at the end.
+        constexpr size_t rowBytes = sizeof(ui32) + 2 * sizeof(ui64) + 1;
+        constexpr size_t pageRows = TestStorageSettings.BucketSizeBytes / rowBytes + 1;
+        constexpr size_t rows = TestStorageSettings.SpillingPagesAtTime * pageRows + 3;
+        td.BlockSize = pageRows + 4;
+        using TValues = TVector<std::optional<ui64>>;
+        TValues keys(rows, 42);
+        TValues payload(rows);
+        for (size_t i = 0; i < rows; ++i) {
+            payload[i] = i;
+        }
+        payload[pageRows] = std::nullopt;
+        payload.back() = std::nullopt;
+        keys[5] = std::nullopt;
+        td.Left = ConvertVectorsToTuples(setup, TValues{42, std::nullopt});
+        td.Right = ConvertVectorsToTuples(setup, keys, payload);
+        payload.erase(payload.begin() + 5);
+        td.Result = ConvertVectorsToTuples(setup, payload);
+
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(WithSpilling);
+        auto graph = ConstructJoinGraphStream(td.Kind, ETestedJoinAlgo::kBlockHash, MakeJoinDescription(td),
+                                              true, td.JoinSettings);
+        CompareListAndBlockStreamIgnoringOrder(td.Result, *graph);
+        if (WithSpilling) {
+            AssertSpilled(*graph);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestBlockBuildOverflowPages, WithSpilling) {
+        TJoinTestData td;
+        auto& setup = *td.Setup;
+        td.Kind = EJoinKind::Inner;
+        td.JoinSettings.BuildSide = EBuildSide::Right;
+        td.SliceBlocks = true;
+        td.BlockSize = 1024;
+        td.LeftKeyColmns = {0};
+        td.RightKeyColmns = {0};
+        td.Renames = {{1, EJoinSide::kRight}, {2, EJoinSide::kRight}};
+
+        // Same prefix, different tails. The first large value exceeds one
+        // page on its own. The other rows repeatedly fill the same bucket.
+        const TString prefix(48, 'k');
+        td.Left = ConvertVectorsToTuples(setup, TVector<TString>{prefix + "a"});
+        constexpr size_t rows = 15000;
+        TVector<TString> keys(rows, prefix + "a");
+        TVector<TString> payload(rows, TString(96, 'p'));
+        TVector<ui32> ids(rows);
+        std::iota(ids.begin(), ids.end(), 0);
+        payload[0] = TString(TestStorageSettings.BucketSizeBytes + 1, 'x');
+        payload[1] = "";
+        payload[2] = "short";
+        keys.back() = prefix + "b";
+        td.Right = ConvertVectorsToTuples(setup, keys, ids, payload);
+        ids.pop_back();
+        payload.pop_back();
+        td.Result = ConvertVectorsToTuples(setup, ids, payload);
+
+        auto descr = MakeJoinDescription(td);
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(WithSpilling);
+        auto graph = ConstructJoinGraphStream(td.Kind, ETestedJoinAlgo::kBlockHash, descr, true, td.JoinSettings);
+        const auto& types = descr.RightSource.ColumnTypes;
+        auto converter = MakeBlockLayoutConverter(TTypeInfoHelper(), {types[0], types[1], types[2]},
+                                                 MakeColumnRoles(3, TVector<ui32>{0}),
+                                                 &graph->GetContext().ArrowMemoryPool);
+        UNIT_ASSERT(converter->CanBucketPackToPages());
+        CompareListAndBlockStreamIgnoringOrder(td.Result, *graph);
+        if (WithSpilling) {
+            AssertSpilled(*graph);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestBlockBuildCompositeKeyPages, WithSpilling) {
+        TJoinTestData td;
+        auto& setup = *td.Setup;
+        td.Kind = EJoinKind::Inner;
+        td.JoinSettings.BuildSide = EBuildSide::Right;
+        td.SliceBlocks = true;
+        td.BlockSize = 24000;
+        td.LeftKeyColmns = {1, 2, 0};
+        td.RightKeyColmns = {3, 1, 2};
+        td.Renames = {{0, EJoinSide::kRight}};
+
+        // Join order is 8/2/4 bytes, packed order is 2/4/8. The first 8-byte
+        // hash word spans all three fields, leaving a 6-byte tail.
+        using TWide = TVector<std::optional<ui64>>;
+        using TSmall = TVector<std::optional<ui16>>;
+        using TMedium = TVector<std::optional<ui32>>;
+        constexpr ui64 wide = 0x1234567887654321ULL;
+        constexpr ui16 small = 0xABCD;
+        constexpr ui32 medium = 0x98765432;
+        td.Left = ConvertVectorsToTuples(setup, TMedium{medium, medium, medium, std::nullopt},
+                                         TWide{wide, std::nullopt, wide, wide},
+                                         TSmall{small, small, std::nullopt, small});
+
+        // A hot key fills a spill batch and a partial page. Each NULL has a
+        // corresponding probe row, and each near miss differs in just one field.
+        constexpr size_t rows = 25000;
+        TWide wideKeys(rows, wide);
+        TSmall smallKeys(rows, small);
+        TMedium mediumKeys(rows, medium);
+        wideKeys[0] = std::nullopt;
+        smallKeys[1] = std::nullopt;
+        mediumKeys[2] = std::nullopt;
+        wideKeys[3] = wide ^ (1ULL << 56);
+        smallKeys[4] = small + 1;
+        mediumKeys[5] = medium + 1;
+        TVector<ui32> ids(rows);
+        std::iota(ids.begin(), ids.end(), 0);
+        td.Right = ConvertVectorsToTuples(setup, ids, smallKeys, mediumKeys, wideKeys);
+        td.Result = ConvertVectorsToTuples(setup, TVector<ui32>(ids.begin() + 6, ids.end()));
+
+        auto descr = MakeJoinDescription(td);
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(WithSpilling);
+        auto graph = ConstructJoinGraphStream(td.Kind, ETestedJoinAlgo::kBlockHash, descr, true, td.JoinSettings);
+        // Check eligibility separately: the regular Pack path produces the same result.
+        const auto& types = descr.RightSource.ColumnTypes;
+        const TVector<TType*> buildTypes{types[3], types[1], types[2], types[0]};
+        auto converter = MakeBlockLayoutConverter(TTypeInfoHelper(), buildTypes,
+                                                 MakeColumnRoles(buildTypes.size(), TVector<ui32>{0, 1, 2}),
+                                                 &graph->GetContext().ArrowMemoryPool);
+        UNIT_ASSERT(converter->CanBucketPackToPages());
+        CompareListAndBlockStreamIgnoringOrder(td.Result, *graph);
+        if (WithSpilling) {
+            AssertSpilled(*graph);
+        }
     }
 
     Y_UNIT_TEST(TestLargeBothSidesInnerSpilling) {

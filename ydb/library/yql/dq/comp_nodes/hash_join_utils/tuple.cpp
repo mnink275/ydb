@@ -1,4 +1,5 @@
 #include "tuple.h"
+#include "tuple_bucket_output.h"
 
 #include <algorithm>
 #include <bit>
@@ -681,10 +682,10 @@ void TTupleLayoutFallback::BucketPack(
     const ui8 **columns, const ui8 **isValidBitmask,
     TPaddedPtr<std::vector<ui8, TMKQLAllocator<ui8>>> reses,
     TPaddedPtr<std::vector<ui8, TMKQLAllocator<ui8>>> overflows, ui32 start,
-    ui32 count, ui32 bucketsLogNum) const {
+    ui32 count, ui32 bucketsLogNum, TBucketPageOutput* pages) const {
     using TTraits = NSimd::TSimdFallbackTraits;
 
-    if (bucketsLogNum == 0) {
+    if (bucketsLogNum == 0 && !pages) {
         auto& bres = reses[0];
         const auto size = bres.size();
 
@@ -698,10 +699,12 @@ void TTupleLayoutFallback::BucketPack(
     std::vector<ui8> resbuf(TotalRowSize);
     ui8 *const res = resbuf.data();
 
-    for (ui32 bucket = 0; bucket < (1u << bucketsLogNum); ++bucket) {
-        auto &bres = reses[bucket];
-        /// memory reserve heuristic
-        bres.reserve(bres.size() + ((count >> bucketsLogNum) + 1) * 9 / 8);
+    if (!pages) {
+        for (ui32 bucket = 0; bucket < (1u << bucketsLogNum); ++bucket) {
+            auto &bres = reses[bucket];
+            /// memory reserve heuristic
+            bres.reserve(bres.size() + ((count >> bucketsLogNum) + 1) * 9 / 8);
+        }
     }
 
     const ui64 bitmaskTail =
@@ -796,49 +799,9 @@ void TTupleLayoutFallback::BucketPack(
         // isValid bitmap is NOT included into hashed data
         WriteUnaligned<ui32>(res, hash);
 
-        /// most-significant bits of hash
-        const auto bucket = hash >> (sizeof(hash) * 8 - bucketsLogNum);
-
-        auto& overflow = overflows[bucket];
-
-        for (auto &col : VariableColumns) {
-            auto dataOffset = ReadUnaligned<ui32>(
-                columns[col.OriginalIndex] + sizeof(ui32) * start);
-            auto nextOffset = ReadUnaligned<ui32>(
-                columns[col.OriginalIndex] + sizeof(ui32) * (start + 1));
-            auto size = nextOffset - dataOffset;
-            auto data = columns[col.OriginalIndex + 1] + dataOffset;
-
-            if (size >= col.DataSize) {
-                res[col.Offset] = 255;
-
-                auto prefixSize = (col.DataSize - 1 - 2 * sizeof(ui32));
-                auto overflowSize = size - prefixSize;
-                auto overflowOffset = overflow.size();
-
-                overflow.resize(overflowOffset + overflowSize);
-
-                WriteUnaligned<ui32>(res + col.Offset + 1 +
-                                        0 * sizeof(ui32),
-                                    overflowOffset);
-                WriteUnaligned<ui32>(
-                    res + col.Offset + 1 + 1 * sizeof(ui32), overflowSize);
-                std::memcpy(res + col.Offset + 1 + 2 * sizeof(ui32), data,
-                            prefixSize);
-                std::memcpy(overflow.data() + overflowOffset,
-                            data + prefixSize, overflowSize);
-            } else {
-                Y_DEBUG_ABORT_UNLESS(size < 255);
-                res[col.Offset] = size;
-                std::memcpy(res + col.Offset + 1, data, size);
-                std::memset(res + col.Offset + 1 + size, 0,
-                            col.DataSize - (size + 1));
-            }
+        if (!AppendBucketRow(*this, columns, start, res, hash, bucketsLogNum, reses, overflows, pages)) {
+            return;
         }
-
-        auto &bres = reses[bucket];
-        bres.resize_uninitialized(bres.size() + TotalRowSize);
-        std::memcpy(bres.data() + bres.size() - TotalRowSize, res, TotalRowSize);
     }
 }
 
