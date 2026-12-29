@@ -149,6 +149,19 @@ struct TColumnDesc {
 };
 
 // Defines in memory layout of tuple.
+// Optional output policy for BucketPack. The owner supplies stable page
+// objects and rotates a full page only after the row and its overflow commit.
+struct TBucketPageOutput {
+    TPaddedPtr<i64> RowCounts;
+    void* Context;
+    void (*Detach)(void* context, ui32 bucket);
+    size_t PageLimit;
+    size_t InitialRows;
+    size_t BytesLeft;
+    ui32 NextRow;
+    bool DropNullKeys;
+};
+
 struct TTupleLayout {
     std::vector<TColumnDesc> OrigColumns; // Columns description and order as
                                           // passed during layout construction
@@ -289,7 +302,8 @@ struct TTupleLayout {
     BucketPack(const ui8 **columns, const ui8 **isValidBitmask,
                  TPaddedPtr<std::vector<ui8, TMKQLAllocator<ui8>>> reses,
                  TPaddedPtr<std::vector<ui8, TMKQLAllocator<ui8>>> overflows,
-                 ui32 start, ui32 count, ui32 bucketsLogNum) const = 0;
+                 ui32 start, ui32 count, ui32 bucketsLogNum,
+                 TBucketPageOutput* pages = nullptr) const = 0;
 
     // Takes packed rows,
     // outputs vector of column sizes in bytes
@@ -341,7 +355,8 @@ struct TTupleLayoutFallback : public TTupleLayout {
     BucketPack(const ui8 **columns, const ui8 **isValidBitmask,
                  TPaddedPtr<std::vector<ui8, TMKQLAllocator<ui8>>> reses,
                  TPaddedPtr<std::vector<ui8, TMKQLAllocator<ui8>>> overflows,
-                 ui32 start, ui32 count, ui32 bucketsLogNum) const override;
+                 ui32 start, ui32 count, ui32 bucketsLogNum,
+                 TBucketPageOutput* pages = nullptr) const override;
 
   protected:
     std::array<std::vector<TColumnDesc>, 5>

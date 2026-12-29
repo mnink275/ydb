@@ -34,8 +34,12 @@ struct TSpillerSettings {
     int BucketSizeBytes;
     int SpillingPagesAtTime;
 
+    int BucketIndex(ui32 hash) const {
+        return hash & (static_cast<ui32>(Buckets) - 1);
+    }
+
     int BucketIndex(TSingleTuple tuple) const {
-        return NPackedTuple::Hash(tuple.PackedData) & (static_cast<ui32>(Buckets) - 1);
+        return BucketIndex(NPackedTuple::Hash(tuple.PackedData));
     }
 };
 

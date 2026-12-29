@@ -3,12 +3,16 @@
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/public/udf/udf_types.h>
 
+#include <arrow/datum.h>
 #include <arrow/type.h>
 
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/tuple.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/layout_converter_common.h>
 
 namespace NKikimr::NMiniKQL {
+
+struct TBucket;
+struct TSpillerSettings;
 
 class IBlockLayoutConverter : private TNonCopyable {
 public:
@@ -21,6 +25,26 @@ public:
     // Can be called multiple times to accumulate packed data in one storage
     virtual void Pack(const TVector<arrow::Datum>& columns, TPackResult& packed) = 0;
     virtual void BucketPack(const TVector<arrow::Datum>& columns, TPaddedPtr<TPackResult> packs, ui32 bucketsLogNum) = 0;
+
+    // The paged overload uses the same low hash bits and page boundaries as AddRow.
+    bool CanBucketPackToPages() const {
+        return !GetTupleLayout()->Columns.empty();
+    }
+
+    // Own the arrays and shifted bitmaps until the block is consumed, including across Yield.
+    struct TBucketPackInput {
+        TVector<arrow::Datum> Columns;
+        TVector<std::shared_ptr<arrow::Buffer>> Relocated;
+        TVector<const ui8*> Data;
+        TVector<const ui8*> Valid;
+    };
+
+    virtual TBucketPackInput PrepareBucketPack(TVector<arrow::Datum> columns) = 0;
+
+    // Returns the first unconsumed row after at most one spill batch of input.
+    virtual size_t BucketPack(TBucketPackInput& input, std::span<TBucket> buckets,
+                              const TSpillerSettings& settings, bool dropNullKeys, size_t first) = 0;
+
     // Can not be called multiple times due to immutability of arrow arrays
     virtual void Unpack(const TPackResult& packed, TVector<arrow::Datum>& columns) = 0;
     // virtual void UnpackApply(const TPackResult& packed, std::function<void(const char*)>);
